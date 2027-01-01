@@ -12,7 +12,8 @@ from __future__ import annotations
 import datetime
 import json
 import os
-from typing import Any, Dict, Iterator, Optional, Tuple
+import re
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from app.logging.setup_logging import get_logger
 
@@ -25,6 +26,10 @@ SIDECAR_SUFFIXES = (".supplemental-metadata.json", ".json")
 
 # Album-level files sit beside the photos and match no image; skip by key.
 ALBUM_METADATA_KEYS = frozenset({"entries", "albumData"})
+
+# A duplicate upload is exported as `IMG_1(1).jpg`, but Takeout moves the index
+# onto the sidecar: `IMG_1.jpg.supplemental-metadata(1).json`, `IMG_1.jpg(1).json`.
+_DUPLICATE_INDEX = re.compile(r"^(?P<stem>.+)(?P<index>\(\d+\))(?P<ext>\.[^.(]+)$")
 
 
 # The last directory listing, reused across its images. A sidecar lookup runs
@@ -64,25 +69,47 @@ def _candidate_paths(image_path: str) -> Iterator[str]:
     directory listing behind the rarer ones is only touched if none of them
     produced a usable sidecar.
     """
+    directory, basename = os.path.split(image_path)
+    duplicate = _DUPLICATE_INDEX.match(basename)
+
+    exact = [image_path + suffix for suffix in SIDECAR_SUFFIXES]
+    if duplicate:
+        original = image_path[: -len(basename)] + duplicate["stem"] + duplicate["ext"]
+        index = duplicate["index"]
+        exact += [original + ".supplemental-metadata" + index + ".json"]
+        exact += [original + index + ".json"]
+
     seen = set()
-    for suffix in SIDECAR_SUFFIXES:
-        candidate = image_path + suffix
-        if os.path.exists(candidate):
+    for candidate in exact:
+        if candidate not in seen and os.path.exists(candidate):
             seen.add(candidate)
             yield candidate
 
-    # Catches the duplicate-index spelling (`.supplemental-metadata(1).json`)
-    # and any variant Takeout has used that is not listed above.
-    directory, basename = os.path.split(image_path)
-    prefix = basename + "."
+    # Catches the duplicate-index spelling (`.supplemental-metadata(1).json`),
+    # names Takeout truncated, and any variant not listed above.
+    # (name prefix, path to rebuild from, what may follow it, required index)
+    prefixes: List[Tuple[str, str, Tuple[str, ...], str]] = [
+        (basename, image_path, (".",), "")
+    ]
+    if duplicate:
+        # The original's sidecar belongs to this duplicate only when it carries
+        # the same index, right after the extension or the suffix.
+        prefixes.append(
+            (duplicate["stem"] + duplicate["ext"], original, (".", "("), index)
+        )
     for name in _sidecar_names(directory or "."):
-        if not name.startswith(prefix):
-            continue
-        # Rebuilt off image_path rather than joined, so the separator matches
-        # the caller's and the paths above dedupe exactly.
-        candidate = image_path + name[len(basename) :]
-        if candidate not in seen:
-            yield candidate
+        for prefix, base_path, separators, required_index in prefixes:
+            rest = name[len(prefix) :]
+            if not name.startswith(prefix) or not rest.startswith(separators):
+                continue
+            if not rest.endswith(required_index + ".json"):
+                continue
+            # Rebuilt off the caller's path rather than joined, so the separator
+            # matches and the paths above dedupe exactly.
+            candidate = base_path + rest
+            if candidate not in seen:
+                seen.add(candidate)
+                yield candidate
 
 
 def _load(path: str) -> Optional[Dict[str, Any]]:
@@ -126,9 +153,9 @@ def _read_coordinates(
         if not isinstance(block, dict):
             continue
         try:
-            latitude = float(block.get("latitude"))
-            longitude = float(block.get("longitude"))
-        except (TypeError, ValueError):
+            latitude = float(block["latitude"])
+            longitude = float(block["longitude"])
+        except (KeyError, TypeError, ValueError):
             continue
         # Takeout writes 0/0 for "no location", not null.
         if latitude == 0.0 and longitude == 0.0:

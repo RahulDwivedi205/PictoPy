@@ -167,3 +167,67 @@ class TestTakeoutSidecarRead:
         jpg.write_bytes(b"")
         write_sidecar(jpg, photoTakenTime={"timestamp": _epoch("2026:03:07 22:30:28")})
         assert takeout_sidecar_read(str(png))[0] is None
+
+
+class TestDuplicateUploads:
+    """
+    Takeout exports a second `IMG_4100.jpg` as `IMG_4100(1).jpg`, but names its
+    sidecar after the original with the index moved to the end.
+    """
+
+    @pytest.fixture
+    def duplicate(self, tmp_path):
+        path = tmp_path / "IMG_4100(1).jpg"
+        path.write_bytes(b"not a real jpeg")
+        return path
+
+    @pytest.mark.parametrize(
+        "sidecar_name",
+        [
+            "IMG_4100.jpg.supplemental-metadata(1).json",
+            "IMG_4100.jpg(1).json",
+            # Takeout truncates long sidecar names.
+            "IMG_4100.jpg.supplemental-metad(1).json",
+        ],
+    )
+    def test_finds_the_sidecar_carrying_its_index(self, duplicate, sidecar_name):
+        (duplicate.parent / sidecar_name).write_text(
+            json.dumps(
+                {
+                    "photoTakenTime": {"timestamp": _epoch("2023:06:02 08:15:00")},
+                    "geoData": {"latitude": 19.076, "longitude": 72.8777},
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert takeout_sidecar_read(str(duplicate)) == (
+            "2023:06:02 08:15:00",
+            19.076,
+            72.8777,
+        )
+
+    def test_does_not_take_the_originals_sidecar(self, duplicate):
+        original = duplicate.with_name("IMG_4100.jpg")
+        write_sidecar(
+            original, photoTakenTime={"timestamp": _epoch("2021:01:01 00:00:00")}
+        )
+        assert takeout_sidecar_read(str(duplicate)) == (None, None, None)
+
+    def test_does_not_take_another_duplicates_sidecar(self, duplicate):
+        write_sidecar(
+            duplicate.with_name("IMG_4100.jpg"),
+            suffix=".supplemental-metadata(11).json",
+            photoTakenTime={"timestamp": _epoch("2021:01:01 00:00:00")},
+        )
+        assert takeout_sidecar_read(str(duplicate)) == (None, None, None)
+
+    def test_prefers_its_own_named_sidecar(self, duplicate):
+        write_sidecar(
+            duplicate, photoTakenTime={"timestamp": _epoch("2024:02:02 10:00:00")}
+        )
+        write_sidecar(
+            duplicate.with_name("IMG_4100.jpg"),
+            suffix=".supplemental-metadata(1).json",
+            photoTakenTime={"timestamp": _epoch("2023:06:02 08:15:00")},
+        )
+        assert takeout_sidecar_read(str(duplicate))[0] == "2024:02:02 10:00:00"
